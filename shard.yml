@@ -8,6 +8,8 @@ authors:
 
 dependencies:
   garnet-ecs:
-    path: ../ecs
+    github: garnet-engine/ecs
+    branch: main
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
