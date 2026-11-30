@@ -1,0 +1,13 @@
+name: garnet-runtime
+description: Host lifecycle and frame coordination for Garnet worlds
+version: 1.0.0
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+dependencies:
+  garnet-ecs:
+    path: ../ecs
+  garnet-jobs:
+    path: ../jobs
