@@ -99,6 +99,9 @@
       @gc_total_bytes : Int64
       @jobs_seen : Jobs::Stats? = nil
       @closed = false
+      # Guards the rings and the name table: systems in a parallel batch
+      # (and job threads) may annotate at the same time.
+      @guard = Atomic(Int32).new(0)
 
       # Installs a recorder on *world* configured from *env*: the file comes
       # from `GARNET_PROFILE` (by default `garnet-profile-<time>.gprof` in
@@ -168,25 +171,28 @@
 
       # Records the instant *name* in the current frame.
       def mark(name : String) : Nil
-        @markers.push(MarkerSample.new(@frame_index, intern(name), elapsed.total_nanoseconds.to_i64), keep_from)
+        at = elapsed.total_nanoseconds.to_i64
+        locked { @markers.push(MarkerSample.new(@frame_index, intern(name), at), keep_from) }
       end
 
       # Records *value* for the counter *name* in the current frame.
       def count(name : String, value : Float64) : Nil
-        @counters.push(CounterSample.new(@frame_index, intern(name), value), keep_from)
+        locked { @counters.push(CounterSample.new(@frame_index, intern(name), value), keep_from) }
       end
 
       # Records a span *name* of *duration* in the `user` phase.
       def span(name : String, duration : Time::Span) : Nil
-        @systems.push(SystemSample.new(@frame_index, intern(name), USER_PHASE, 1_u16, duration.total_nanoseconds.to_i64), keep_from)
+        locked { @systems.push(SystemSample.new(@frame_index, intern(name), USER_PHASE, 1_u16, duration.total_nanoseconds.to_i64), keep_from) }
       end
 
       # Records a render pass of the current frame. *gpu* is `nil` when the
       # backend can't time passes.
       def pass(name : String, cpu : Time::Span, gpu : Time::Span?, draws : Int, instances : Int, triangles : Int) : Nil
         gpu_ns = gpu ? gpu.total_nanoseconds.to_i64 : NO_GPU
-        @passes.push(PassSample.new(@frame_index, intern(name), cpu.total_nanoseconds.to_i64, gpu_ns,
-          draws.to_i32, instances.to_i32, triangles.to_i64), keep_from)
+        locked do
+          @passes.push(PassSample.new(@frame_index, intern(name), cpu.total_nanoseconds.to_i64, gpu_ns,
+            draws.to_i32, instances.to_i32, triangles.to_i64), keep_from)
+        end
       end
 
       # Ends the current frame, which began work at *work_started*, and
@@ -194,6 +200,10 @@
       def end_frame(world : World, work_started : Time::Instant, now : Time::Instant = Time.instant) : Nil
         return if @closed
         @collectors.each &.call(self)
+        locked { store_frame(world, work_started, now) }
+      end
+
+      private def store_frame(world : World, work_started : Time::Instant, now : Time::Instant) : Nil
         frame = @frame_index
         keep = keep_from
         world.schedule.each_frame_timing do |timing|
@@ -223,6 +233,10 @@
 
       # A snapshot of the frames kept so far.
       def session : Session
+        locked { snapshot }
+      end
+
+      private def snapshot : Session
         # The window of finished frames: the current one hasn't ended.
         keep = @frame_index >= @window ? @frame_index - @window : 0_u32
         done = @frame_index
@@ -261,6 +275,19 @@
       # The oldest frame the window still keeps once the current frame ends.
       private def keep_from : UInt32
         @frame_index >= @window ? @frame_index - @window + 1 : 0_u32
+      end
+
+      private def locked(&)
+        until @guard.swap(1, :acquire) == 0
+          while @guard.get(:relaxed) != 0
+            Intrinsics.pause
+          end
+        end
+        begin
+          yield
+        ensure
+          @guard.set(0, :release)
+        end
       end
 
       private def intern(name : String) : UInt16
