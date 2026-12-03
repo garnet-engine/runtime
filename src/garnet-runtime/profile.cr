@@ -1,0 +1,283 @@
+require "json"
+require "garnet-ecs"
+
+module Garnet
+  # Profiling sessions recorded by player builds.
+  #
+  # A build compiled with `-Dgarnet_profile` (`garnet build --profiling`)
+  # includes `Profile::Recorder`, which samples every frame into
+  # preallocated rings and writes a `.gprof` session file when the game
+  # exits. The editor's Profiler opens those files. Recording only writes
+  # to disk: there is no channel back to the editor, and builds without the
+  # flag contain none of the recorder.
+  #
+  # The data types, `Session.read` and `Session#summary` are always
+  # available, so tools can read sessions without the flag.
+  #
+  # Games annotate sessions with `Profile.mark`, `Profile.count` and
+  # `Profile.measure`. Without the flag they compile to nothing.
+  module Profile
+    # Whether this build includes the recorder.
+    ENABLED = {{ flag?(:garnet_profile) }}
+
+    # The session file's leading bytes.
+    MAGIC = "GPRF"
+    # The session format version this build reads and writes.
+    VERSION = 1_u16
+    # Phase code of spans recorded with `Profile.measure`.
+    USER_PHASE = 255_u8
+    # `PassSample#gpu_ns` when the backend can't time passes on the GPU.
+    NO_GPU = -1_i64
+
+    # Raised for a file that is not a session this build can read.
+    class FormatError < Exception
+    end
+
+    # One frame. Times are nanoseconds; *start_ns* counts from the start of
+    # the session. *interval_ns* is the time since the previous frame ended
+    # (what players feel, including vsync waits), and *work_ns* the time
+    # this frame spent from polling input to its frame boundary. Memory
+    # figures come from the collector at the end of the frame;
+    # *allocated_bytes* is what the frame allocated.
+    record FrameSample,
+      index : UInt32,
+      start_ns : Int64,
+      interval_ns : Int64,
+      work_ns : Int64,
+      heap_bytes : Int64,
+      free_bytes : Int64,
+      allocated_bytes : Int64,
+      gc_collections : UInt32,
+      gc_pause_ns : Int64,
+      jobs_completed : Int32,
+      jobs_busy_ns : Int64
+
+    # One ECS system's time in a frame (or a `Profile.measure` span when
+    # *phase* is `USER_PHASE`). *name* indexes `Session#names`.
+    record SystemSample, frame : UInt32, name : UInt16, phase : UInt8, runs : UInt16, duration_ns : Int64
+
+    # One render pass. *gpu_ns* is `NO_GPU` when unavailable.
+    record PassSample, frame : UInt32, name : UInt16, cpu_ns : Int64, gpu_ns : Int64,
+      draws : Int32, instances : Int32, triangles : Int64
+
+    # A `Profile.mark` call, *at_ns* from the start of the session.
+    record MarkerSample, frame : UInt32, name : UInt16, at_ns : Int64
+
+    # A `Profile.count` value.
+    record CounterSample, frame : UInt32, name : UInt16, value : Float64
+
+    # One garbage collection: its start, full duration and the part that
+    # stopped the world.
+    record GCPauseSample, frame : UInt32, start_ns : Int64, duration_ns : Int64, stop_the_world_ns : Int64
+
+    # Adds a named instant to the session, for example `"boss_spawn"`.
+    def self.mark(world : World, name : String) : Nil
+      {% if flag?(:garnet_profile) %}
+        world.resource?(Recorder).try &.mark(name)
+      {% end %}
+    end
+
+    # Records *value* for the counter *name* in the current frame.
+    def self.count(world : World, name : String, value : Number) : Nil
+      {% if flag?(:garnet_profile) %}
+        world.resource?(Recorder).try &.count(name, value.to_f64)
+      {% end %}
+    end
+
+    # Runs the block, recording its duration as the span *name* in the
+    # session's `user` phase. Returns the block's value.
+    def self.measure(world : World, name : String, &)
+      {% if flag?(:garnet_profile) %}
+        if recorder = world.resource?(Recorder)
+          started = Time.instant
+          begin
+            return yield
+          ensure
+            recorder.span(name, Time.instant - started)
+          end
+        end
+      {% end %}
+      yield
+    end
+
+    # The phase name for a `SystemSample#phase` code.
+    def self.phase_name(code : UInt8) : String
+      return "user" if code == USER_PHASE
+      Schedule::Phase.from_value?(code.to_i32).try(&.to_s.underscore) || "phase_#{code}"
+    end
+
+    # A recorded session: its metadata, name table and samples, oldest first.
+    class Session
+      getter meta : Hash(String, JSON::Any)
+      getter names : Array(String)
+      getter frames : Array(FrameSample)
+      getter systems : Array(SystemSample)
+      getter passes : Array(PassSample)
+      getter markers : Array(MarkerSample)
+      getter counters : Array(CounterSample)
+      getter gc_pauses : Array(GCPauseSample)
+
+      def initialize(@meta = {} of String => JSON::Any, @names = [] of String, @frames = [] of FrameSample,
+                     @systems = [] of SystemSample, @passes = [] of PassSample, @markers = [] of MarkerSample,
+                     @counters = [] of CounterSample, @gc_pauses = [] of GCPauseSample)
+      end
+
+      # Reads the session file at *path*.
+      def self.read(path : String | Path) : Session
+        File.open(path, "rb") { |file| read(file) }
+      end
+
+      # Reads a session from *io*. Raises `FormatError` when *io* doesn't
+      # hold a session of a supported version.
+      def self.read(io : IO) : Session
+        magic = Bytes.new(MAGIC.bytesize)
+        io.read_fully?(magic) || raise FormatError.new("Not a Garnet profile session (file too short)")
+        raise FormatError.new("Not a Garnet profile session (bad magic)") unless String.new(magic) == MAGIC
+        version = read_u16(io)
+        raise FormatError.new("Profile session version #{version} is newer than this build reads (#{VERSION})") if version > VERSION
+        meta = JSON.parse(read_string(io, read_u32(io))).as_h? || raise FormatError.new("Profile session metadata is not an object")
+        names = Array(String).new(read_u32(io)) { read_string(io, read_u16(io)) }
+        frames = read_array(io) do
+          FrameSample.new(read_u32(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io),
+            read_i64(io), read_u32(io), read_i64(io), read_i32(io), read_i64(io))
+        end
+        systems = read_array(io) { SystemSample.new(read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)) }
+        passes = read_array(io) do
+          PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io))
+        end
+        markers = read_array(io) { MarkerSample.new(read_u32(io), read_u16(io), read_i64(io)) }
+        counters = read_array(io) { CounterSample.new(read_u32(io), read_u16(io), read_f64(io)) }
+        pauses = read_array(io) { GCPauseSample.new(read_u32(io), read_i64(io), read_i64(io), read_i64(io)) }
+        session = new(meta, names, frames, systems, passes, markers, counters, pauses)
+        session.validate!
+        session
+      rescue IO::EOFError
+        raise FormatError.new("Profile session is truncated")
+      end
+
+      # Writes the session to *path* atomically (through a temporary file).
+      def write(path : String | Path) : Nil
+        path = path.to_s
+        dir = File.dirname(path)
+        Dir.mkdir_p(dir) unless dir.empty? || dir == "."
+        temporary = "#{path}.tmp.#{Process.pid}"
+        begin
+          File.open(temporary, "wb") { |file| write(file) }
+          File.rename(temporary, path)
+        ensure
+          File.delete?(temporary)
+        end
+      end
+
+      # Writes the session in the `.gprof` format to *io*.
+      def write(io : IO) : Nil
+        io << MAGIC
+        io.write_bytes(VERSION, IO::ByteFormat::LittleEndian)
+        Session.write_string(io, @meta.to_json, UInt32)
+        io.write_bytes(@names.size.to_u32, IO::ByteFormat::LittleEndian)
+        @names.each { |name| Session.write_string(io, name, UInt16) }
+        Session.write_array(io, @frames) do |frame|
+          Session.put(io, frame.index, frame.start_ns, frame.interval_ns, frame.work_ns, frame.heap_bytes, frame.free_bytes,
+            frame.allocated_bytes, frame.gc_collections, frame.gc_pause_ns, frame.jobs_completed, frame.jobs_busy_ns)
+        end
+        Session.write_array(io, @systems) do |sample|
+          Session.put(io, sample.frame, sample.name, sample.phase, sample.runs, sample.duration_ns)
+        end
+        Session.write_array(io, @passes) do |pass|
+          Session.put(io, pass.frame, pass.name, pass.cpu_ns, pass.gpu_ns, pass.draws, pass.instances, pass.triangles)
+        end
+        Session.write_array(io, @markers) { |marker| Session.put(io, marker.frame, marker.name, marker.at_ns) }
+        Session.write_array(io, @counters) { |counter| Session.put(io, counter.frame, counter.name, counter.value) }
+        Session.write_array(io, @gc_pauses) do |pause|
+          Session.put(io, pause.frame, pause.start_ns, pause.duration_ns, pause.stop_the_world_ns)
+        end
+      end
+
+      # The name at *index* of `#names`.
+      def name(index : UInt16) : String
+        @names[index]? || "?"
+      end
+
+      # Raises `FormatError` if a sample names an index outside `#names`.
+      def validate! : Nil
+        count = @names.size
+        bad = @systems.any? { |sample| sample.name >= count } || @passes.any? { |sample| sample.name >= count } ||
+              @markers.any? { |sample| sample.name >= count } || @counters.any? { |sample| sample.name >= count }
+        raise FormatError.new("Profile session refers to a name it doesn't define") if bad
+      end
+
+      # Statistics over the session, or over frames *from_frame* to
+      # *to_frame* (inclusive frame indices) when given.
+      def summary(from_frame : Int? = nil, to_frame : Int? = nil, *, hitch_ms : Float64? = nil) : Summary
+        Summary.new(self, from_frame.try(&.to_u32), to_frame.try(&.to_u32), hitch_ms)
+      end
+
+      # Writes a Chrome/Perfetto JSON trace: frames, GC collections and
+      # markers as slices and instants, with heap, allocation and counter
+      # tracks.
+      def write_trace(io : IO) : Nil
+        JSON.build(io) do |json|
+          json.object do
+            json.field "traceEvents" do
+              json.array do
+                @frames.each do |frame|
+                  {name: "frame #{frame.index}", ph: "X", pid: 1, tid: 0, ts: frame.start_ns / 1000.0, dur: frame.work_ns / 1000.0}.to_json(json)
+                  {name: "heap", ph: "C", pid: 1, tid: 0, ts: frame.start_ns / 1000.0,
+                   args: {heap_bytes: frame.heap_bytes, allocated_bytes: frame.allocated_bytes}}.to_json(json)
+                end
+                @gc_pauses.each do |pause|
+                  {name: "gc", ph: "X", pid: 1, tid: 1, ts: pause.start_ns / 1000.0, dur: pause.duration_ns / 1000.0,
+                   args: {stop_the_world_us: pause.stop_the_world_ns / 1000.0}}.to_json(json)
+                end
+                @markers.each do |marker|
+                  {name: name(marker.name), ph: "i", s: "g", pid: 1, tid: 0, ts: marker.at_ns / 1000.0}.to_json(json)
+                end
+                starts = @frames.to_h { |frame| {frame.index, frame.start_ns} }
+                @counters.each do |counter|
+                  {name: name(counter.name), ph: "C", pid: 1, tid: 0, ts: (starts[counter.frame]? || 0_i64) / 1000.0,
+                   args: {value: counter.value}}.to_json(json)
+                end
+              end
+            end
+          end
+        end
+      end
+
+      protected def self.put(io : IO, *values) : Nil
+        values.each { |value| io.write_bytes(value, IO::ByteFormat::LittleEndian) }
+      end
+
+      protected def self.write_string(io : IO, text : String, size : T.class) : Nil forall T
+        bytes = text.to_slice
+        bytes = bytes[0, T::MAX.to_i32] if bytes.size > T::MAX
+        io.write_bytes(T.new(bytes.size), IO::ByteFormat::LittleEndian)
+        io.write(bytes)
+      end
+
+      protected def self.write_array(io : IO, items : Array(T), & : T ->) : Nil forall T
+        io.write_bytes(items.size.to_u32, IO::ByteFormat::LittleEndian)
+        items.each { |item| yield item }
+      end
+
+      private def self.read_array(io : IO, & : -> T) : Array(T) forall T
+        count = read_u32(io)
+        Array(T).new(count) { yield }
+      end
+
+      private def self.read_string(io : IO, size : Int) : String
+        bytes = Bytes.new(size)
+        io.read_fully(bytes)
+        String.new(bytes)
+      end
+
+      {% for pair in [{"u8", UInt8}, {"u16", UInt16}, {"u32", UInt32}, {"i32", Int32}, {"i64", Int64}, {"f64", Float64}] %}
+        private def self.read_{{ pair[0].id }}(io : IO) : {{ pair[1] }}
+          io.read_bytes({{ pair[1] }}, IO::ByteFormat::LittleEndian)
+        end
+      {% end %}
+    end
+  end
+end
+
+require "./profile/summary"
+require "./profile/recorder"
