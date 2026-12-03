@@ -101,17 +101,21 @@
       @closed = false
 
       # Installs a recorder on *world* configured from *env*: the file comes
-      # from `GARNET_PROFILE` (by default `garnet-profile-<time>.gprof` in the
-      # current directory) and the window from `GARNET_PROFILE_FRAMES`.
-      # Returns the existing recorder if *world* has one, or `nil` when
-      # `GARNET_PROFILE` turns recording off.
-      def self.install(world : World, env = ENV) : Recorder?
+      # from `GARNET_PROFILE` (by default `garnet-profile-<time>.gprof` in
+      # *directory*, or the current directory) and the window from
+      # `GARNET_PROFILE_FRAMES`. Mobile drivers pass their app's writable
+      # directory. Returns the existing recorder if *world* has one, or `nil`
+      # when `GARNET_PROFILE` turns recording off.
+      def self.install(world : World, env = ENV, *, directory : String? = nil) : Recorder?
         if existing = world.resource?(Recorder)
           return existing
         end
         path = env[PATH_ENV]?.presence
         return nil if path && {"0", "off", "false"}.includes?(path.downcase)
-        path ||= "garnet-profile-#{Time.local.to_s("%Y%m%d-%H%M%S")}.gprof"
+        path ||= begin
+          name = "garnet-profile-#{Time.local.to_s("%Y%m%d-%H%M%S")}.gprof"
+          directory ? File.join(directory, name) : name
+        end
         window = env[FRAMES_ENV]?.try(&.to_i?) || DEFAULT_FRAMES
         recorder = new(path, window: window)
         recorder.attach(world)

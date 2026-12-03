@@ -123,6 +123,7 @@ require "garnet-runtime"
       world.schedule.profiling?.should be_true
       Garnet::Profile::Recorder.install(world, {} of String => String).should be(recorder)
       Garnet::Profile::Recorder.install(Garnet::World.new, {} of String => String).not_nil!.path.not_nil!.should match(/\Agarnet-profile-\d{8}-\d{6}\.gprof\z/)
+      Garnet::Profile::Recorder.install(Garnet::World.new, {} of String => String, directory: "/data/app").not_nil!.path.not_nil!.should start_with("/data/app/garnet-profile-")
       expect_raises(ArgumentError, /positive/) { Garnet::Profile::Recorder.new(window: 0) }
     end
 
