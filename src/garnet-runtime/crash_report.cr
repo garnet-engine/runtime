@@ -42,6 +42,7 @@ module Garnet
   struct CrashReport
     SCHEMA          = "garnet-crash-v1"
     DEFAULT_VERSION = "0.1.0"
+    alias LogSource = LogRing | Enumerable(String)
 
     getter timestamp : String
     getter app_name : String
@@ -68,7 +69,7 @@ module Garnet
                      app_version : String = DEFAULT_VERSION,
                      engine_version : String = DEFAULT_VERSION,
                      gpu_info : String? = nil,
-                     logs : LogRing | Enumerable(String) | Nil = nil,
+                     logs : LogSource? = nil,
                      tags : Hash(String, String) = {} of String => String) : self
       recent = case logs
                when LogRing            then logs.entries
@@ -156,7 +157,7 @@ module Garnet
                    app_version : String = DEFAULT_VERSION,
                    engine_version : String = DEFAULT_VERSION,
                    gpu_info : String? = nil,
-                   logs : LogRing | Enumerable(String) | Nil = nil,
+                   logs : LogSource? = nil,
                    tags : Hash(String, String) = {} of String => String,
                    rethrow : Bool = true,
                    on_crash : Proc(CrashReport, Path, Nil)? = nil,
