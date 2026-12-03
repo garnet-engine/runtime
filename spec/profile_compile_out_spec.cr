@@ -43,7 +43,10 @@ private def release_symbols(dir : String, name : String, flags : Array(String)) 
   File.write(source, PROFILED_PROGRAM)
   output = File.join(dir, name)
   errors = IO::Memory.new
-  status = Process.run("crystal", ["build", "--release", "--no-debug", source, "-o", output] + flags, error: errors, output: errors)
+  # A cache of its own: the compiler tidies its cache directory, which
+  # would remove the running spec executable from the shared one.
+  env = {"CRYSTAL_CACHE_DIR" => File.join(dir, "cache")}
+  status = Process.run("crystal", ["build", "--release", "--no-debug", source, "-o", output] + flags, env: env, error: errors, output: errors)
   fail "crystal build failed: #{errors}" unless status.success?
   symbols = IO::Memory.new
   Process.run("nm", [output], output: symbols).success?.should be_true
