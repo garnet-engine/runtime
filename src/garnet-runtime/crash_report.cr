@@ -40,7 +40,8 @@ module Garnet
   # app/engine version, OS/arch/GPU metadata, and recent log entries, written
   # atomically to disk on unhandled exceptions across macOS, Linux, and Windows.
   struct CrashReport
-    SCHEMA = "garnet-crash-v1"
+    SCHEMA          = "garnet-crash-v1"
+    DEFAULT_VERSION = "0.1.0"
 
     getter timestamp : String
     getter app_name : String
@@ -64,8 +65,8 @@ module Garnet
 
     def self.capture(exception : Exception, *,
                      app_name : String = "garnet-app",
-                     app_version : String = "0.1.0",
-                     engine_version : String = "0.1.0",
+                     app_version : String = DEFAULT_VERSION,
+                     engine_version : String = DEFAULT_VERSION,
                      gpu_info : String? = nil,
                      logs : LogRing | Enumerable(String) | Nil = nil,
                      tags : Hash(String, String) = {} of String => String) : self
@@ -152,8 +153,8 @@ module Garnet
     # (unless *rethrow* is false).
     def self.guard(directory : String | Path, *,
                    app_name : String = "garnet-app",
-                   app_version : String = "0.1.0",
-                   engine_version : String = "0.1.0",
+                   app_version : String = DEFAULT_VERSION,
+                   engine_version : String = DEFAULT_VERSION,
                    gpu_info : String? = nil,
                    logs : LogRing | Enumerable(String) | Nil = nil,
                    tags : Hash(String, String) = {} of String => String,
