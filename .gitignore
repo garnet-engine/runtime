@@ -9,3 +9,4 @@
 *.dwarf
 *.dSYM/
 **/.DS_Store
+*.gprof
