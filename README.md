@@ -55,6 +55,40 @@ active. A close request or `World#exit` ends the loop with `Close`.
 `Runtime#frame`, which measures the host clock. `Runtime` and the raw hosts
 stay usable directly for custom loops.
 
+## Profiling sessions
+
+Builds compiled with `-Dgarnet_profile` (`garnet build --profiling`, or
+`garnet run --profiling`) record a profiling session and write it to a
+`.gprof` file when the game exits. Without the flag the recorder is not
+compiled at all. Recording is read-only observation: it writes a file and
+never talks to the editor. Open the file in the editor's Profiler.
+
+- `HostDriver` installs a `Garnet::Profile::Recorder` world resource.
+  `GARNET_PROFILE=path.gprof` names the file (default
+  `garnet-profile-<time>.gprof` in the working directory; `0`/`off`
+  disables recording) and `GARNET_PROFILE_FRAMES` the rolling window of
+  most recent frames kept (default 3600).
+- Each frame records the time since the previous frame and the time
+  worked, every ECS system's time and run count, GC collections and pauses,
+  heap size and bytes allocated, `Jobs` worker activity, and render passes
+  (CPU and GPU time, draws, instances, triangles) that the renderer
+  reports through `Recorder#pass` or `#add_collector`.
+- Games annotate with `Garnet::Profile.mark(world, "boss_spawn")`,
+  `Profile.count(world, "enemies", n)` and
+  `Profile.measure(world, "ai.plan") { ... }`, which compile to nothing
+  without the flag.
+- `Garnet::Profile::Session.read(path)` reads a session in any build;
+  `#summary(from_frame, to_frame)` gives frame-time percentiles and
+  histogram, hitches, per-system and per-phase statistics, pass and draw
+  statistics, GC and allocation statistics, markers and counters as
+  JSON-serializable data, and `#write_trace(io)` exports Chrome/Perfetto
+  JSON.
+
+Samples go into preallocated rings of pointer-free structs, so recording
+stops allocating once the rings hold a window. The `.gprof` format is
+little-endian binary: `GPRF`, a version, JSON metadata, a name table, then
+fixed-size frame, system, pass, marker, counter and GC records.
+
 ## Crash Reporting
 
 `Garnet::CrashReport.guard(dir, app_name:, app_version:, gpu_info:, logs: ring)`

@@ -1,6 +1,7 @@
 require "garnet-ecs"
 require "./garnet-runtime/diagnostics"
 require "./garnet-runtime/crash_report"
+require "./garnet-runtime/profile"
 
 module Garnet
   # Describes a host lifecycle transition or service notification.

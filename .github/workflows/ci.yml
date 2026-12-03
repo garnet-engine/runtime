@@ -34,6 +34,9 @@ jobs:
       - name: Run specs
         run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
 
+      - name: Run specs with the profiling recorder
+        run: GARNET_PROFILE=off CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec -Dgarnet_profile
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -52,3 +55,6 @@ jobs:
 
       - name: Run specs
         run: CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec
+
+      - name: Run specs with the profiling recorder
+        run: GARNET_PROFILE=off CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec -Dgarnet_profile
