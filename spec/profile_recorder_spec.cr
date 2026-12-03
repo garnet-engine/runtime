@@ -127,6 +127,29 @@ require "garnet-runtime"
       expect_raises(ArgumentError, /positive/) { Garnet::Profile::Recorder.new(window: 0) }
     end
 
+    it "takes annotations from several threads at once" do
+      world = Garnet::World.new
+      jobs = Garnet::Jobs.new(4)
+      recorder = Garnet::Profile::Recorder.new(window: 2)
+      recorder.attach(world)
+      jobs.parallel_for(8, chunk_size: 1) do |_range, chunk|
+        500.times do |index|
+          recorder.mark("chunk.#{chunk % 4}")
+          recorder.count("value.#{chunk}", index.to_f64)
+          recorder.span("work", 1.microsecond)
+        end
+      end
+      recorder.end_frame(world, Time.instant)
+      session = recorder.session
+      session.markers.size.should eq(4000)
+      session.counters.size.should eq(4000)
+      session.systems.count(&.phase.==(Garnet::Profile::USER_PHASE)).should eq(4000)
+      session.names.count(&.starts_with?("chunk.")).should eq(4)
+      session.names.size.should eq(session.names.uniq.size)
+    ensure
+      jobs.try &.close
+    end
+
     it "grows rings until they hold a window, then reuses them" do
       ring = Garnet::Profile::Ring(Garnet::Profile::MarkerSample).new(2)
       4.times { |index| ring.push(Garnet::Profile::MarkerSample.new(0_u32, 0_u16, index.to_i64), 0_u32) }
