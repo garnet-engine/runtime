@@ -54,3 +54,10 @@ active. A close request or `World#exit` ends the loop with `Close`.
 `Runtime#step(delta)` advances an exact delta while active, alongside
 `Runtime#frame`, which measures the host clock. `Runtime` and the raw hosts
 stay usable directly for custom loops.
+
+## Crash Reporting
+
+`Garnet::CrashReport.guard(dir, app_name:, app_version:, gpu_info:, logs: ring)`
+captures unhandled exceptions (exception class, message, stack trace, platform,
+arch, GPU info, tags, and recent `Garnet::LogRing` entries) and writes an
+atomic `garnet-crash-v1` JSON report to disk before re-raising.
