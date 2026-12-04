@@ -22,12 +22,16 @@ module Garnet
 
     # The session file's leading bytes.
     MAGIC = "GPRF"
-    # The session format version this build reads and writes.
-    VERSION = 1_u16
+    # The session format version this build writes. It reads this and every
+    # older version.
+    VERSION = 2_u16
     # Phase code of spans recorded with `Profile.measure`.
     USER_PHASE = 255_u8
     # `PassSample#gpu_ns` when the backend can't time passes on the GPU.
     NO_GPU = -1_i64
+    # `SystemSample#start_ns` when the session didn't record start times
+    # (version 1 sessions).
+    NO_START = -1_i64
 
     # Raised for a file that is not a session this build can read.
     class FormatError < Exception
@@ -54,7 +58,12 @@ module Garnet
 
     # One ECS system's time in a frame (or a `Profile.measure` span when
     # *phase* is `USER_PHASE`). *name* indexes `Session#names`.
-    record SystemSample, frame : UInt32, name : UInt16, phase : UInt8, runs : UInt16, duration_ns : Int64
+    #
+    # *start_ns* is when its first run that frame began, counted from the
+    # start of the session (`NO_START` when unknown), and *lane* the thread
+    # it ran on: 0 for the World thread, `n` for `Jobs` worker `n - 1`.
+    record SystemSample, frame : UInt32, name : UInt16, phase : UInt8, runs : UInt16, duration_ns : Int64,
+      start_ns : Int64 = NO_START, lane : UInt8 = 0_u8
 
     # One render pass. *gpu_ns* is `NO_GPU` when unavailable.
     record PassSample, frame : UInt32, name : UInt16, cpu_ns : Int64, gpu_ns : Int64,
@@ -93,11 +102,25 @@ module Garnet
           begin
             return yield
           ensure
-            recorder.span(name, Time.instant - started)
+            recorder.span(name, Time.instant - started, started, lane(world))
           end
         end
       {% end %}
       yield
+    end
+
+    # The timeline lane of the calling thread in *world*: 0 off the job
+    # pool's workers (the World thread), `n` on worker `n - 1`.
+    def self.lane(world : World) : UInt8
+      # `World#jobs` would start the shared pool; only look at one that runs.
+      jobs = world.resource?(Jobs) || Jobs.shared? || return 0_u8
+      index = jobs.worker_index
+      index >= jobs.worker_count ? 0_u8 : (index + 1).clamp(0, UInt8::MAX).to_u8
+    end
+
+    # A display name for timeline *lane*.
+    def self.lane_name(lane : Int) : String
+      lane == 0 ? "World thread" : "Worker #{lane - 1}"
     end
 
     # The phase name for a `SystemSample#phase` code.
@@ -141,7 +164,14 @@ module Garnet
           FrameSample.new(read_u32(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io),
             read_i64(io), read_u32(io), read_i64(io), read_i32(io), read_i64(io))
         end
-        systems = read_array(io) { SystemSample.new(read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)) }
+        systems = read_array(io) do
+          frame, name, phase, runs, duration = read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)
+          if version >= 2
+            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io))
+          else
+            SystemSample.new(frame, name, phase, runs, duration)
+          end
+        end
         passes = read_array(io) do
           PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io))
         end
@@ -181,7 +211,7 @@ module Garnet
             frame.allocated_bytes, frame.gc_collections, frame.gc_pause_ns, frame.jobs_completed, frame.jobs_busy_ns)
         end
         Session.write_array(io, @systems) do |sample|
-          Session.put(io, sample.frame, sample.name, sample.phase, sample.runs, sample.duration_ns)
+          Session.put(io, sample.frame, sample.name, sample.phase, sample.runs, sample.duration_ns, sample.start_ns, sample.lane)
         end
         Session.write_array(io, @passes) do |pass|
           Session.put(io, pass.frame, pass.name, pass.cpu_ns, pass.gpu_ns, pass.draws, pass.instances, pass.triangles)
@@ -213,9 +243,12 @@ module Garnet
       end
 
       # Writes a Chrome/Perfetto JSON trace: frames, GC collections and
-      # markers as slices and instants, with heap, allocation and counter
-      # tracks.
+      # markers as slices and instants, every system and `Profile.measure`
+      # span on the lane of the thread that ran it, and heap, allocation and
+      # counter tracks. Each lane is a named thread: `frames`, `gc`, `World
+      # thread` and `Worker n`.
       def write_trace(io : IO) : Nil
+        lanes = Set(Int32).new
         JSON.build(io) do |json|
           json.object do
             json.field "traceEvents" do
@@ -229,6 +262,12 @@ module Garnet
                   {name: "gc", ph: "X", pid: 1, tid: 1, ts: pause.start_ns / 1000.0, dur: pause.duration_ns / 1000.0,
                    args: {stop_the_world_us: pause.stop_the_world_ns / 1000.0}}.to_json(json)
                 end
+                @systems.each do |sample|
+                  next if sample.start_ns == NO_START
+                  lanes << sample.lane.to_i32
+                  {name: name(sample.name), cat: Profile.phase_name(sample.phase), ph: "X", pid: 1, tid: TRACE_LANE_TID + sample.lane,
+                   ts: sample.start_ns / 1000.0, dur: sample.duration_ns / 1000.0, args: {frame: sample.frame, runs: sample.runs}}.to_json(json)
+                end
                 @markers.each do |marker|
                   {name: name(marker.name), ph: "i", s: "g", pid: 1, tid: 0, ts: marker.at_ns / 1000.0}.to_json(json)
                 end
@@ -237,10 +276,30 @@ module Garnet
                   {name: name(counter.name), ph: "C", pid: 1, tid: 0, ts: (starts[counter.frame]? || 0_i64) / 1000.0,
                    args: {value: counter.value}}.to_json(json)
                 end
+                {name: "process_name", ph: "M", pid: 1, args: {name: @meta["program"]?.try(&.as_s?) || "garnet"}}.to_json(json)
+                {name: "thread_name", ph: "M", pid: 1, tid: 0, args: {name: "frames"}}.to_json(json)
+                {name: "thread_name", ph: "M", pid: 1, tid: 1, args: {name: "gc"}}.to_json(json)
+                lanes.each do |lane|
+                  {name: "thread_name", ph: "M", pid: 1, tid: TRACE_LANE_TID + lane, args: {name: Profile.lane_name(lane)}}.to_json(json)
+                  {name: "thread_sort_index", ph: "M", pid: 1, tid: TRACE_LANE_TID + lane, args: {sort_index: TRACE_LANE_TID + lane}}.to_json(json)
+                end
               end
             end
           end
         end
+      end
+
+      # Trace thread id of timeline lane 0; lane `n` is this plus `n`.
+      TRACE_LANE_TID = 10
+
+      # The timeline of the frame with index *frame*: one lane per thread
+      # that ran systems or `Profile.measure` spans, then a GC lane when
+      # collections ran. Returns `nil` when the session doesn't keep that
+      # frame.
+      def timeline(frame : Int) : Timeline?
+        index = frame.to_u32
+        sample = @frames.find { |candidate| candidate.index == index } || return
+        Timeline.new(self, sample)
       end
 
       protected def self.put(io : IO, *values) : Nil
@@ -280,4 +339,5 @@ module Garnet
 end
 
 require "./profile/summary"
+require "./profile/timeline"
 require "./profile/recorder"

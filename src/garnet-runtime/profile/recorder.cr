@@ -180,9 +180,14 @@
         locked { @counters.push(CounterSample.new(@frame_index, intern(name), value), keep_from) }
       end
 
-      # Records a span *name* of *duration* in the `user` phase.
-      def span(name : String, duration : Time::Span) : Nil
-        locked { @systems.push(SystemSample.new(@frame_index, intern(name), USER_PHASE, 1_u16, duration.total_nanoseconds.to_i64), keep_from) }
+      # Records a span *name* of *duration* in the `user` phase. *started*
+      # places it on the timeline, in *lane* (see `SystemSample`).
+      def span(name : String, duration : Time::Span, started : Time::Instant? = nil, lane : UInt8 = 0_u8) : Nil
+        start_ns = started ? (started - @origin).total_nanoseconds.to_i64 : NO_START
+        locked do
+          @systems.push(SystemSample.new(@frame_index, intern(name), USER_PHASE, 1_u16, duration.total_nanoseconds.to_i64,
+            start_ns, lane), keep_from)
+        end
       end
 
       # Records a render pass of the current frame. *gpu* is `nil` when the
@@ -206,9 +211,13 @@
       private def store_frame(world : World, work_started : Time::Instant, now : Time::Instant) : Nil
         frame = @frame_index
         keep = keep_from
-        world.schedule.each_frame_timing do |timing|
+        schedule = world.schedule
+        origin_ns = schedule.frame_started.try { |started| (started - @origin).total_nanoseconds.to_i64 }
+        schedule.each_frame_timing do |timing|
+          start_ns = origin_ns ? origin_ns + timing.started.total_nanoseconds.to_i64 : NO_START
           @systems.push(SystemSample.new(frame, intern(timing.name || "system"), timing.phase.value.to_u8,
-            timing.runs.clamp(0, UInt16::MAX).to_u16, timing.duration.total_nanoseconds.to_i64), keep)
+            timing.runs.clamp(0, UInt16::MAX).to_u16, timing.duration.total_nanoseconds.to_i64,
+            start_ns, timing.lane.clamp(0, UInt8::MAX).to_u8), keep)
         end
         collections = 0_u32
         pause_ns = 0_i64
