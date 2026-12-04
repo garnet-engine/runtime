@@ -69,7 +69,8 @@ never talks to the editor. Open the file in the editor's Profiler.
   disables recording) and `GARNET_PROFILE_FRAMES` the rolling window of
   most recent frames kept (default 3600).
 - Each frame records the time since the previous frame and the time
-  worked, every ECS system's time and run count, GC collections and pauses,
+  worked, every ECS system's time, run count, start time and thread (its
+  timeline lane: the World thread or a `Jobs` worker), GC collections and pauses,
   heap size and bytes allocated, `Jobs` worker activity, and render passes
   (CPU and GPU time, draws, instances, triangles) that the renderer
   reports through `Recorder#pass` or `#add_collector`.
@@ -81,13 +82,18 @@ never talks to the editor. Open the file in the editor's Profiler.
   `#summary(from_frame, to_frame)` gives frame-time percentiles and
   histogram, hitches, per-system and per-phase statistics, pass and draw
   statistics, GC and allocation statistics, markers and counters as
-  JSON-serializable data, and `#write_trace(io)` exports Chrome/Perfetto
-  JSON.
+  JSON-serializable data. `#timeline(frame)` lays one frame out in lanes
+  (one per thread, plus GC) with markers and the frame's passes, and
+  `#write_trace(io)` exports Chrome/Perfetto JSON with systems and spans on
+  named per-thread tracks.
 
 Samples go into preallocated rings of pointer-free structs, so recording
 stops allocating once the rings hold a window. The `.gprof` format is
 little-endian binary: `GPRF`, a version, JSON metadata, a name table, then
-fixed-size frame, system, pass, marker, counter and GC records.
+fixed-size frame, system, pass, marker, counter and GC records. Version 2
+added each system record's start time and lane; version 1 files still
+read, with `NO_START` starts (their timelines are laid end to end and
+marked estimated).
 
 ## Crash Reporting
 

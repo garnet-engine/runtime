@@ -12,10 +12,16 @@ end
 private def sample_session : P::Session
   frames = (0...10).map { |index| frame(index, index == 7 ? 50.0 : 16.0, collections: index == 7 ? 1_u32 : 0_u32, pause_ms: index == 7 ? 4.0 : 0.0) }
   systems = (0...10).flat_map do |index|
-    [P::SystemSample.new(index.to_u32, 0_u16, Garnet::Schedule::Phase::Update.value.to_u8, 1_u16, 2_000_000_i64),
-     P::SystemSample.new(index.to_u32, 1_u16, Garnet::Schedule::Phase::FixedUpdate.value.to_u8, 2_u16, (index == 7 ? 30_000_000_i64 : 1_000_000_i64))]
+    frame_start = index.to_i64 * 16_000_000
+    physics = index == 7 ? 30_000_000_i64 : 1_000_000_i64
+    # Fixed updates first, then "game.ai" on the World thread.
+    [P::SystemSample.new(index.to_u32, 0_u16, Garnet::Schedule::Phase::Update.value.to_u8, 1_u16, 2_000_000_i64,
+      frame_start + 100_000 + physics, 0_u8),
+     P::SystemSample.new(index.to_u32, 1_u16, Garnet::Schedule::Phase::FixedUpdate.value.to_u8, 2_u16, physics,
+       frame_start + 100_000, 0_u8)]
   end
-  systems << P::SystemSample.new(3_u32, 4_u16, P::USER_PHASE, 1_u16, 500_000_i64)
+  # A `Profile.measure` span on Jobs worker 1, beside "game.ai".
+  systems << P::SystemSample.new(3_u32, 4_u16, P::USER_PHASE, 1_u16, 500_000_i64, 3_i64 * 16_000_000 + 1_200_000, 2_u8)
   passes = (0...10).flat_map do |index|
     [P::PassSample.new(index.to_u32, 2_u16, 1_000_000_i64, 3_000_000_i64, 10, 20, 300_i64),
      P::PassSample.new(index.to_u32, 3_u16, 500_000_i64, P::NO_GPU, 2, 2, 4_i64)]
@@ -67,6 +73,62 @@ describe Garnet::Profile::Session do
     io = IO::Memory.new
     bad.write(io)
     expect_raises(P::FormatError, /doesn't define/) { P::Session.read(IO::Memory.new(io.to_slice)) }
+  end
+
+  it "reads version 1 sessions, which have no start times or lanes" do
+    io = IO::Memory.new
+    le = IO::ByteFormat::LittleEndian
+    io << "GPRF"
+    io.write_bytes(1_u16, le)
+    meta = %({"program":"old"})
+    io.write_bytes(meta.bytesize.to_u32, le)
+    io << meta
+    io.write_bytes(2_u32, le)
+    {"a", "b"}.each { |name| io.write_bytes(name.bytesize.to_u16, le); io << name }
+    io.write_bytes(1_u32, le)
+    [0_u32, 0_i64, 16_000_000_i64, 8_000_000_i64, 1_i64, 1_i64, 0_i64, 0_u32, 0_i64, 0_i32, 0_i64].each { |value| io.write_bytes(value, le) }
+    io.write_bytes(2_u32, le)
+    {0_u16, 1_u16}.each do |name|
+      [0_u32, name, Garnet::Schedule::Phase::Update.value.to_u8, 1_u16, 3_000_000_i64].each { |value| io.write_bytes(value, le) }
+    end
+    4.times { io.write_bytes(0_u32, le) }
+    session = P::Session.read(IO::Memory.new(io.to_slice))
+    session.systems.map(&.start_ns).should eq([P::NO_START, P::NO_START])
+    session.systems.map(&.lane).should eq([0_u8, 0_u8])
+    timeline = session.timeline(0).should_not be_nil
+    timeline.estimated?.should be_true
+    timeline.lanes.map(&.lane).should eq([0])
+    timeline.lanes.first.spans.map { |span| {span.name, span.start_ms, span.milliseconds} }.should eq([{"a", 0.0, 3.0}, {"b", 3.0, 3.0}])
+    # Rewriting upgrades it to the current version.
+    rewritten = IO::Memory.new
+    session.write(rewritten)
+    rewritten.to_slice[4, 2].should eq(Bytes[P::VERSION.to_u8, 0])
+  end
+
+  it "lays out a frame's systems, spans and collections in lanes" do
+    session = sample_session
+    session.timeline(99).should be_nil
+    timeline = session.timeline(7).should_not be_nil
+    timeline.estimated?.should be_false
+    timeline.frame.should eq(7)
+    timeline.work_ms.should eq(25.0)
+    timeline.lanes.map { |lane| {lane.lane, lane.name} }.should eq([{0, "World thread"}, {P::Timeline::GC_LANE, "GC"}])
+    world = timeline.lanes.first.spans
+    world.map(&.name).should eq(["game.physics", "game.ai"])
+    world.map(&.start_ms).should eq([0.1, 30.1])
+    world.first.runs.should eq(2)
+    world.first.phase.should eq("fixed_update")
+    timeline.lanes.last.spans.first.start_ms.should eq(1.0)
+    timeline.markers.map { |marker| {marker.name, marker.start_ms} }.should eq([{"boss_spawn", 0.0}])
+    timeline.passes.map(&.name).should eq(["scene", "2d"])
+    timeline.passes.last.gpu_ms.should be_nil
+    timeline.span_ms.should eq(32.1)
+
+    worker = session.timeline(3).should_not be_nil
+    worker.lanes.map { |lane| {lane.lane, lane.name} }.should eq([{0, "World thread"}, {2, "Worker 1"}])
+    worker.lanes.last.spans.first.phase.should eq("user")
+    worker.lanes.last.spans.first.start_ms.should eq(1.2)
+    JSON.parse(worker.to_json)["lanes"][1]["spans"][0]["name"].as_s.should eq("pathfind")
   end
 
   it "summarizes frame times, systems, passes, memory, markers and counters" do
@@ -140,6 +202,16 @@ describe Garnet::Profile::Session do
     events.find! { |event| event["name"] == "gc" }["dur"].as_f.should eq(4000.0)
     events.find! { |event| event["name"] == "boss_spawn" }["ph"].should eq("i")
     events.count { |event| event["name"] == "enemies" }.should eq(2)
+    # Systems sit on the lane of the thread that ran them, at their start.
+    tid = P::Session::TRACE_LANE_TID
+    ai = events.select { |event| event["name"] == "game.ai" }
+    ai.size.should eq(10)
+    ai.first["tid"].as_i.should eq(tid)
+    ai.first["ts"].as_f.should eq(1100.0)
+    ai.first["cat"].as_s.should eq("update")
+    events.find! { |event| event["name"] == "pathfind" }["tid"].as_i.should eq(tid + 2)
+    names = events.select { |event| event["name"] == "thread_name" }.to_h { |event| {event["tid"].as_i, event["args"]["name"].as_s} }
+    names.should eq({0 => "frames", 1 => "gc", tid => "World thread", tid + 2 => "Worker 1"})
   end
 end
 

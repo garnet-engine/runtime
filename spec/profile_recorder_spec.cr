@@ -70,6 +70,18 @@ require "garnet-runtime"
       plans.size.should eq(5)
       plans.all? { |sample| sample.phase == Garnet::Profile::USER_PHASE && sample.duration_ns >= 100_000 }.should be_true
       ticks.zip(plans).all? { |tick, plan| tick.duration_ns >= plan.duration_ns }.should be_true
+      # Spans sit inside their frame, on the World thread: the plan inside its tick.
+      session.frames.zip(ticks, plans).each do |frame, tick, plan|
+        tick.lane.should eq(0)
+        plan.lane.should eq(0)
+        tick.start_ns.should be >= frame.start_ns
+        (tick.start_ns + tick.duration_ns).should be <= frame.start_ns + frame.work_ns
+        plan.start_ns.should be >= tick.start_ns
+        (plan.start_ns + plan.duration_ns).should be <= tick.start_ns + tick.duration_ns
+      end
+      timeline = session.timeline(1).should_not be_nil
+      timeline.estimated?.should be_false
+      timeline.lanes.first.spans.map(&.name).should contain("game.plan")
 
       session.markers.map { |marker| {marker.frame, session.name(marker.name)} }.should eq([{2_u32, "boss_spawn"}])
       session.counters.map(&.value).should eq([0.0, 1.0, 2.0, 3.0, 4.0])
