@@ -24,14 +24,21 @@ module Garnet
     MAGIC = "GPRF"
     # The session format version this build writes. It reads this and every
     # older version.
-    VERSION = 2_u16
+    VERSION = 5_u16
     # Phase code of spans recorded with `Profile.measure`.
     USER_PHASE = 255_u8
+    # Phase code of editor host/UI overhead spans recorded during in-editor Preview.
+    EDITOR_PHASE = 254_u8
+    # Lane code of editor host/UI overhead spans recorded during in-editor Preview.
+    EDITOR_LANE = 250_u8
     # `PassSample#gpu_ns` when the backend can't time passes on the GPU.
     NO_GPU = -1_i64
     # `SystemSample#start_ns` when the session didn't record start times
     # (version 1 sessions).
     NO_START = -1_i64
+    # `SystemSample#stack_id` / `MarkerSample#stack_id` when no call stack was
+    # captured. Non-zero values are 1-based indices into `Session#stacks`.
+    NO_STACK = 0_u32
 
     # Raised for a file that is not a session this build can read.
     class FormatError < Exception
@@ -60,17 +67,23 @@ module Garnet
     # *phase* is `USER_PHASE`). *name* indexes `Session#names`.
     #
     # *start_ns* is when its first run that frame began, counted from the
-    # start of the session (`NO_START` when unknown), and *lane* the thread
-    # it ran on: 0 for the World thread, `n` for `Jobs` worker `n - 1`.
+    # start of the session (`NO_START` when unknown), *lane* the thread
+    # it ran on: 0 for the World thread, `n` for `Jobs` worker `n - 1`, and
+    # *stack_id* a 1-based index into `Session#stacks` (`NO_STACK` when none).
     record SystemSample, frame : UInt32, name : UInt16, phase : UInt8, runs : UInt16, duration_ns : Int64,
-      start_ns : Int64 = NO_START, lane : UInt8 = 0_u8
+      start_ns : Int64 = NO_START, lane : UInt8 = 0_u8, stack_id : UInt32 = NO_STACK,
+      allocated_bytes : Int64 = 0_i64
 
-    # One render pass. *gpu_ns* is `NO_GPU` when unavailable.
+    # One render pass. *gpu_ns* is `NO_GPU` when unavailable; *gpu_start_ns* is
+    # session-relative nanoseconds when GPU execution began (`NO_START` when
+    # unavailable, e.g. format versions 1–4).
     record PassSample, frame : UInt32, name : UInt16, cpu_ns : Int64, gpu_ns : Int64,
-      draws : Int32, instances : Int32, triangles : Int64
+      draws : Int32, instances : Int32, triangles : Int64, allocated_bytes : Int64 = 0_i64,
+      gpu_start_ns : Int64 = NO_START
 
-    # A `Profile.mark` call, *at_ns* from the start of the session.
-    record MarkerSample, frame : UInt32, name : UInt16, at_ns : Int64
+    # A `Profile.mark` call, *at_ns* from the start of the session, with an
+    # optional 1-based *stack_id* into `Session#stacks`.
+    record MarkerSample, frame : UInt32, name : UInt16, at_ns : Int64, stack_id : UInt32 = NO_STACK
 
     # A `Profile.count` value.
     record CounterSample, frame : UInt32, name : UInt16, value : Float64
@@ -80,9 +93,10 @@ module Garnet
     record GCPauseSample, frame : UInt32, start_ns : Int64, duration_ns : Int64, stop_the_world_ns : Int64
 
     # Adds a named instant to the session, for example `"boss_spawn"`.
-    def self.mark(world : World, name : String) : Nil
+    # Captures the calling stack when *stack* is true.
+    def self.mark(world : World, name : String, *, stack : Bool = true) : Nil
       {% if flag?(:garnet_profile) %}
-        world.resource?(Recorder).try &.mark(name)
+        world.resource?(Recorder).try &.mark(name, capture_stack: stack)
       {% end %}
     end
 
@@ -94,15 +108,19 @@ module Garnet
     end
 
     # Runs the block, recording its duration as the span *name* in the
-    # session's `user` phase. Returns the block's value.
-    def self.measure(world : World, name : String, &)
+    # session's `user` phase. Captures the caller stack when *stack* is true.
+    # Returns the block's value.
+    def self.measure(world : World, name : String, *, stack : Bool = true, &)
       {% if flag?(:garnet_profile) %}
         if recorder = world.resource?(Recorder)
+          stack_id = stack ? recorder.capture_stack : NO_STACK
           started = Time.instant
+          alloc_before = GC.stats.total_bytes.to_i64
           begin
             return yield
           ensure
-            recorder.span(name, Time.instant - started, started, lane(world))
+            alloc_delta = (GC.stats.total_bytes.to_i64 - alloc_before).clamp(0_i64, Int64::MAX)
+            recorder.span(name, Time.instant - started, started, lane(world), stack_id: stack_id, allocated_bytes: alloc_delta)
           end
         end
       {% end %}
@@ -120,12 +138,15 @@ module Garnet
 
     # A display name for timeline *lane*.
     def self.lane_name(lane : Int) : String
-      lane == 0 ? "World thread" : "Worker #{lane - 1}"
+      return "World thread" if lane == 0
+      return "Editor" if lane == EDITOR_LANE
+      "Worker #{lane - 1}"
     end
 
     # The phase name for a `SystemSample#phase` code.
     def self.phase_name(code : UInt8) : String
       return "user" if code == USER_PHASE
+      return "editor" if code == EDITOR_PHASE
       Schedule::Phase.from_value?(code.to_i32).try(&.to_s.underscore) || "phase_#{code}"
     end
 
@@ -139,10 +160,15 @@ module Garnet
       getter markers : Array(MarkerSample)
       getter counters : Array(CounterSample)
       getter gc_pauses : Array(GCPauseSample)
+      # Deduplicated call stacks (innermost caller first), each frame an index
+      # into `#names`. Referenced by 1-based `stack_id` on `SystemSample` and
+      # `MarkerSample`.
+      getter stacks : Array(Array(UInt16))
 
       def initialize(@meta = {} of String => JSON::Any, @names = [] of String, @frames = [] of FrameSample,
                      @systems = [] of SystemSample, @passes = [] of PassSample, @markers = [] of MarkerSample,
-                     @counters = [] of CounterSample, @gc_pauses = [] of GCPauseSample)
+                     @counters = [] of CounterSample, @gc_pauses = [] of GCPauseSample,
+                     @stacks = [] of Array(UInt16))
       end
 
       # Reads the session file at *path*.
@@ -166,19 +192,43 @@ module Garnet
         end
         systems = read_array(io) do
           frame, name, phase, runs, duration = read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)
-          if version >= 2
+          if version >= 4
+            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io), read_i64(io))
+          elsif version >= 3
+            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io))
+          elsif version >= 2
             SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io))
           else
             SystemSample.new(frame, name, phase, runs, duration)
           end
         end
         passes = read_array(io) do
-          PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io))
+          if version >= 5
+            PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io), read_i64(io), read_i64(io))
+          elsif version >= 4
+            PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io), read_i64(io))
+          else
+            PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io))
+          end
         end
-        markers = read_array(io) { MarkerSample.new(read_u32(io), read_u16(io), read_i64(io)) }
+        markers = read_array(io) do
+          if version >= 3
+            MarkerSample.new(read_u32(io), read_u16(io), read_i64(io), read_u32(io))
+          else
+            MarkerSample.new(read_u32(io), read_u16(io), read_i64(io))
+          end
+        end
         counters = read_array(io) { CounterSample.new(read_u32(io), read_u16(io), read_f64(io)) }
         pauses = read_array(io) { GCPauseSample.new(read_u32(io), read_i64(io), read_i64(io), read_i64(io)) }
-        session = new(meta, names, frames, systems, passes, markers, counters, pauses)
+        stacks = if version >= 3
+                   read_array(io) do
+                     count = read_u16(io)
+                     Array(UInt16).new(count) { read_u16(io) }
+                   end
+                 else
+                   [] of Array(UInt16)
+                 end
+        session = new(meta, names, frames, systems, passes, markers, counters, pauses, stacks)
         session.validate!
         session
       rescue IO::EOFError
@@ -211,15 +261,21 @@ module Garnet
             frame.allocated_bytes, frame.gc_collections, frame.gc_pause_ns, frame.jobs_completed, frame.jobs_busy_ns)
         end
         Session.write_array(io, @systems) do |sample|
-          Session.put(io, sample.frame, sample.name, sample.phase, sample.runs, sample.duration_ns, sample.start_ns, sample.lane)
+          Session.put(io, sample.frame, sample.name, sample.phase, sample.runs, sample.duration_ns, sample.start_ns,
+            sample.lane, sample.stack_id, sample.allocated_bytes)
         end
         Session.write_array(io, @passes) do |pass|
-          Session.put(io, pass.frame, pass.name, pass.cpu_ns, pass.gpu_ns, pass.draws, pass.instances, pass.triangles)
+          Session.put(io, pass.frame, pass.name, pass.cpu_ns, pass.gpu_ns, pass.draws, pass.instances, pass.triangles,
+            pass.allocated_bytes, pass.gpu_start_ns)
         end
-        Session.write_array(io, @markers) { |marker| Session.put(io, marker.frame, marker.name, marker.at_ns) }
+        Session.write_array(io, @markers) { |marker| Session.put(io, marker.frame, marker.name, marker.at_ns, marker.stack_id) }
         Session.write_array(io, @counters) { |counter| Session.put(io, counter.frame, counter.name, counter.value) }
         Session.write_array(io, @gc_pauses) do |pause|
           Session.put(io, pause.frame, pause.start_ns, pause.duration_ns, pause.stop_the_world_ns)
+        end
+        Session.write_array(io, @stacks) do |stack|
+          io.write_bytes(stack.size.to_u16, IO::ByteFormat::LittleEndian)
+          stack.each { |frame_idx| io.write_bytes(frame_idx, IO::ByteFormat::LittleEndian) }
         end
       end
 
@@ -228,12 +284,22 @@ module Garnet
         @names[index]? || "?"
       end
 
-      # Raises `FormatError` if a sample names an index outside `#names`.
+      # Resolved caller frame strings (innermost caller first) for 1-based *stack_id*.
+      def stack_frames(stack_id : UInt32) : Array(String)
+        return [] of String if stack_id == NO_STACK || stack_id > @stacks.size
+        @stacks[stack_id - 1].map { |idx| name(idx) }
+      end
+
+      # Raises `FormatError` if a sample names an index outside `#names` or `#stacks`.
       def validate! : Nil
         count = @names.size
-        bad = @systems.any? { |sample| sample.name >= count } || @passes.any? { |sample| sample.name >= count } ||
-              @markers.any? { |sample| sample.name >= count } || @counters.any? { |sample| sample.name >= count }
-        raise FormatError.new("Profile session refers to a name it doesn't define") if bad
+        stack_count = @stacks.size
+        bad = @systems.any? { |sample| sample.name >= count || sample.stack_id > stack_count } ||
+              @passes.any? { |sample| sample.name >= count } ||
+              @markers.any? { |sample| sample.name >= count || sample.stack_id > stack_count } ||
+              @counters.any? { |sample| sample.name >= count } ||
+              @stacks.any? { |stack| stack.any?(&.>=(count)) }
+        raise FormatError.new("Profile session refers to a name or stack it doesn't define") if bad
       end
 
       # Statistics over the session, or over frames *from_frame* to

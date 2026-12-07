@@ -171,5 +171,39 @@ require "garnet-runtime"
       ring.to_a(0_u32).map(&.at_ns).should eq([1_i64, 2_i64, 3_i64, 9_i64])
       ring.to_a(1_u32).map(&.at_ns).should eq([9_i64])
     end
+
+    it "captures and deduplicates caller stacks on Profile.measure and Profile.mark in gprof v3" do
+      path = File.tempname("stacks", ".gprof")
+      world = Garnet::World.new
+      recorder = Garnet::Profile::Recorder.new(path, window: 4)
+      recorder.attach(world)
+
+      started = Time.instant
+      2.times do
+        Garnet::Profile.measure(world, "shared.helper") { 1 + 1 }
+      end
+      Garnet::Profile.mark(world, "important_event")
+      recorder.end_frame(world, started)
+      recorder.close(world)
+
+      session = Garnet::Profile::Session.read(path)
+      session.stacks.should_not be_empty
+      measure_samples = session.systems.select { |sample| session.name(sample.name) == "shared.helper" }
+      measure_samples.size.should eq(2)
+      measure_samples[0].stack_id.should be > 0_u32
+      # Both calls came from the exact same call site and share one deduplicated stack ID.
+      measure_samples[0].stack_id.should eq(measure_samples[1].stack_id)
+      session.stack_frames(measure_samples[0].stack_id).should_not be_empty
+
+      marker = session.markers.find! { |item| session.name(item.name) == "important_event" }
+      marker.stack_id.should be > 0_u32
+
+      timeline = session.timeline(0).should_not be_nil
+      span = timeline.lanes.first.spans.find! { |item| item.name == "shared.helper" }
+      span.stack.should_not be_empty
+      timeline.markers.first.stack.should_not be_empty
+    ensure
+      path.try { |file| File.delete?(file) }
+    end
   end
 {% end %}

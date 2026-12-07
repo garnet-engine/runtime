@@ -2,7 +2,8 @@ module Garnet::Profile
   # A span on a `Timeline` lane. *start_ms* counts from the start of the
   # frame's work; *runs* is how often a system ran (several fixed updates
   # are one span of their summed time, starting at the first run).
-  record TimelineSpan, name : String, phase : String, start_ms : Float64, milliseconds : Float64, runs : Int32 = 1 do
+  record TimelineSpan, name : String, phase : String, start_ms : Float64, milliseconds : Float64, runs : Int32 = 1,
+    stack : Array(String) = [] of String, allocated_kb : Float64 = 0.0 do
     include JSON::Serializable
 
     # Where the span ends, from the start of the frame's work.
@@ -67,7 +68,8 @@ module Garnet::Profile
           lane = system.lane.to_i32
         end
         (by_lane[lane] ||= [] of TimelineSpan) << TimelineSpan.new(session.name(system.name), Profile.phase_name(system.phase),
-          start.round(4), millis.round(4), system.runs.to_i32)
+          start.round(4), millis.round(4), system.runs.to_i32, session.stack_frames(system.stack_id),
+          (system.allocated_bytes / 1024.0).round(2))
       end
       @lanes = by_lane.keys.sort!.map do |lane|
         TimelineLane.new(lane, Profile.lane_name(lane), by_lane[lane].sort_by!(&.start_ms))
@@ -77,25 +79,34 @@ module Garnet::Profile
       end
       @lanes << TimelineLane.new(GC_LANE, "GC", collections) unless collections.empty?
       @markers = session.markers.select(&.frame.==(@frame)).map do |marker|
-        TimelineSpan.new(session.name(marker.name), "marker", ((marker.at_ns - origin) / 1e6).round(4), 0.0)
+        TimelineSpan.new(session.name(marker.name), "marker", ((marker.at_ns - origin) / 1e6).round(4), 0.0,
+          1, session.stack_frames(marker.stack_id))
       end
       @passes = session.passes.select(&.frame.==(@frame)).map do |pass|
+        gpu_start_ms = pass.gpu_start_ns != NO_START ? ((pass.gpu_start_ns - origin) / 1e6).round(4) : nil
         TimelinePass.new(session.name(pass.name), (pass.cpu_ns / 1e6).round(4), pass.gpu_ns >= 0 ? (pass.gpu_ns / 1e6).round(4) : nil,
-          pass.draws, pass.triangles)
+          pass.draws, pass.triangles, pass.instances, (pass.allocated_bytes / 1024.0).round(2), gpu_start_ms)
       end
     end
 
-    # The latest end of any span, at least the frame's work time: the width
-    # a view needs to show the whole frame.
+    # The latest end of any span or timestamped GPU pass, at least the frame's
+    # work time: the width a view needs to show the whole frame.
     def span_ms : Float64
       ends = @lanes.flat_map(&.spans.map(&.end_ms))
+      @passes.each do |pass|
+        if (gs = pass.gpu_start_ms) && (gd = pass.gpu_ms) && gs >= 0.0
+          ends << (gs + gd)
+        end
+      end
       ([@work_ms] + ends).max
     end
   end
 
   # A render pass listed on a `Timeline`. *gpu_ms* is `nil` when the
-  # backend couldn't time it.
-  record TimelinePass, name : String, cpu_ms : Float64, gpu_ms : Float64?, draws : Int32, triangles : Int64 do
+  # backend couldn't time it; *gpu_start_ms* is when GPU execution began
+  # relative to the frame's work start (`nil` when unavailable).
+  record TimelinePass, name : String, cpu_ms : Float64, gpu_ms : Float64?, draws : Int32, triangles : Int64,
+    instances : Int32 = 0, allocated_kb : Float64 = 0.0, gpu_start_ms : Float64? = nil do
     include JSON::Serializable
   end
 end

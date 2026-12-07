@@ -20,14 +20,15 @@ module Garnet::Profile
   end
 
   # Per-name statistics of an ECS system or user span.
-  record SystemSummary, name : String, phase : String, frames : Int32, runs_per_frame : Float64, milliseconds : Stats do
+  record SystemSummary, name : String, phase : String, frames : Int32, runs_per_frame : Float64, milliseconds : Stats,
+    allocated_kb : Stats = Stats::EMPTY do
     include JSON::Serializable
   end
 
   # Per-name statistics of a render pass. *gpu_milliseconds* is `nil` when
   # the backend couldn't time it.
   record PassSummary, name : String, frames : Int32, cpu_milliseconds : Stats, gpu_milliseconds : Stats?,
-    draws : Float64, instances : Float64, triangles : Float64 do
+    draws : Float64, instances : Float64, triangles : Float64, allocated_kb : Stats = Stats::EMPTY do
     include JSON::Serializable
   end
 
@@ -197,8 +198,9 @@ module Garnet::Profile
       end
       summaries = groups.map do |(name, phase), samples|
         runs = samples.sum(&.runs.to_i32)
+        allocs = samples.any?(&.allocated_bytes.>(0)) ? Stats.of(samples.map(&.allocated_bytes./(1024.0))) : Stats::EMPTY
         SystemSummary.new(session.name(name), Profile.phase_name(phase), samples.size, runs / samples.size,
-          Stats.of(samples.map(&.duration_ns./(1e6))))
+          Stats.of(samples.map(&.duration_ns./(1e6))), allocs)
       end
       summaries.sort_by! { |summary| -summary.milliseconds.p95 }
     end
@@ -219,8 +221,10 @@ module Garnet::Profile
       groups.map do |name, samples|
         timed = samples.select(&.gpu_ns.>=(0))
         gpu = timed.empty? ? nil : Stats.of(timed.map(&.gpu_ns./(1e6)))
+        allocs = samples.any?(&.allocated_bytes.>(0)) ? Stats.of(samples.map(&.allocated_bytes./(1024.0))) : Stats::EMPTY
         PassSummary.new(session.name(name), samples.size, Stats.of(samples.map(&.cpu_ns./(1e6))), gpu,
-          samples.sum(&.draws) / samples.size, samples.sum(&.instances) / samples.size, samples.sum(&.triangles) / samples.size)
+          samples.sum(&.draws) / samples.size, samples.sum(&.instances) / samples.size, samples.sum(&.triangles) / samples.size,
+          allocs)
       end
     end
 

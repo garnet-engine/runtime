@@ -144,6 +144,10 @@ module Garnet
       @runtime = runtime
       {% if flag?(:garnet_profile) %}
         @recorder = Profile::Recorder.install(world)
+        {% if !flag?(:win32) && !flag?(:wasm32) %}
+          Signal::TERM.trap { world.exit }
+          Signal::INT.trap { world.exit }
+        {% end %}
       {% end %}
       begin
         until world.exiting?
@@ -174,6 +178,10 @@ module Garnet
           end
         end
       ensure
+        {% if flag?(:garnet_profile) && !flag?(:win32) && !flag?(:wasm32) %}
+          Signal::TERM.reset
+          Signal::INT.reset
+        {% end %}
         runtime.handle(:close)
         {% if flag?(:garnet_profile) %}
           @recorder.try &.close(world)

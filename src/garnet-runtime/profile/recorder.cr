@@ -79,6 +79,8 @@
       DEFAULT_FRAMES = 3600
       # Initial room per frame for system samples; rings grow when needed.
       SYSTEMS_PER_FRAME = 32
+      # Maximum stack frames kept per captured call stack.
+      MAX_STACK_DEPTH = 24
 
       # Where `#close` writes the session, if anywhere.
       property path : String?
@@ -91,6 +93,8 @@
 
       @names = {} of String => UInt16
       @name_list = [] of String
+      @raw_stacks = [] of Exception::CallStack
+      @raw_stack_ids = {} of Exception::CallStack => UInt32
       @collectors = [] of Proc(Recorder, Nil)
       @origin : Time::Instant
       @origin_ticks : Int64
@@ -169,10 +173,23 @@
         Time.instant - @origin
       end
 
+      # Captures the calling thread's raw return addresses (zero symbolication
+      # overhead on the hot path) and returns a deduplicated 1-based stack ID.
+      # Symbolication happens once in `#snapshot` / `#close`.
+      def capture_stack : UInt32
+        {% if flag?(:wasm32) %}
+          NO_STACK
+        {% else %}
+          stack = Exception::CallStack.new
+          locked { intern_raw_stack(stack) }
+        {% end %}
+      end
+
       # Records the instant *name* in the current frame.
-      def mark(name : String) : Nil
+      def mark(name : String, *, capture_stack : Bool = false, stack_id : UInt32 = NO_STACK) : Nil
         at = elapsed.total_nanoseconds.to_i64
-        locked { @markers.push(MarkerSample.new(@frame_index, intern(name), at), keep_from) }
+        resolved_stack = stack_id != NO_STACK ? stack_id : (capture_stack ? self.capture_stack : NO_STACK)
+        locked { @markers.push(MarkerSample.new(@frame_index, intern(name), at, resolved_stack), keep_from) }
       end
 
       # Records *value* for the counter *name* in the current frame.
@@ -182,21 +199,25 @@
 
       # Records a span *name* of *duration* in the `user` phase. *started*
       # places it on the timeline, in *lane* (see `SystemSample`).
-      def span(name : String, duration : Time::Span, started : Time::Instant? = nil, lane : UInt8 = 0_u8) : Nil
+      def span(name : String, duration : Time::Span, started : Time::Instant? = nil, lane : UInt8 = 0_u8,
+               *, stack_id : UInt32 = NO_STACK, allocated_bytes : Int64 = 0_i64) : Nil
         start_ns = started ? (started - @origin).total_nanoseconds.to_i64 : NO_START
         locked do
           @systems.push(SystemSample.new(@frame_index, intern(name), USER_PHASE, 1_u16, duration.total_nanoseconds.to_i64,
-            start_ns, lane), keep_from)
+            start_ns, lane, stack_id, allocated_bytes), keep_from)
         end
       end
 
       # Records a render pass of the current frame. *gpu* is `nil` when the
-      # backend can't time passes.
-      def pass(name : String, cpu : Time::Span, gpu : Time::Span?, draws : Int, instances : Int, triangles : Int) : Nil
+      # backend can't time passes; *gpu_start_ns* is monotonic CPU-aligned
+      # ticks when GPU execution began (converted to session-relative ns).
+      def pass(name : String, cpu : Time::Span, gpu : Time::Span?, draws : Int, instances : Int, triangles : Int,
+               *, allocated_bytes : Int64 = 0_i64, gpu_start_ns : Int64? = nil) : Nil
         gpu_ns = gpu ? gpu.total_nanoseconds.to_i64 : NO_GPU
+        rel_start = gpu_start_ns ? (gpu_start_ns - @origin_ticks) : NO_START
         locked do
           @passes.push(PassSample.new(@frame_index, intern(name), cpu.total_nanoseconds.to_i64, gpu_ns,
-            draws.to_i32, instances.to_i32, triangles.to_i64), keep_from)
+            draws.to_i32, instances.to_i32, triangles.to_i64, allocated_bytes, rel_start), keep_from)
         end
       end
 
@@ -217,7 +238,7 @@
           start_ns = origin_ns ? origin_ns + timing.started.total_nanoseconds.to_i64 : NO_START
           @systems.push(SystemSample.new(frame, intern(timing.name || "system"), timing.phase.value.to_u8,
             timing.runs.clamp(0, UInt16::MAX).to_u16, timing.duration.total_nanoseconds.to_i64,
-            start_ns, timing.lane.clamp(0, UInt8::MAX).to_u8), keep)
+            start_ns, timing.lane.clamp(0, UInt8::MAX).to_u8, NO_STACK, timing.allocated_bytes), keep)
         end
         collections = 0_u32
         pause_ns = 0_i64
@@ -251,8 +272,68 @@
         done = @frame_index
         meta = @meta.dup
         meta["frames_recorded"] = JSON::Any.new(done.to_i64)
+        resolved_stacks = symbolicate_stacks
         Session.new(meta, @name_list.dup, @frames.to_a(keep, done), @systems.to_a(keep, done), @passes.to_a(keep, done),
-          @markers.to_a(keep, done), @counters.to_a(keep, done), @gc_pauses.to_a(keep, done))
+          @markers.to_a(keep, done), @counters.to_a(keep, done), @gc_pauses.to_a(keep, done), resolved_stacks)
+      end
+
+      private def intern_raw_stack(stack : Exception::CallStack) : UInt32
+        if existing = @raw_stack_ids[stack]?
+          return existing
+        end
+        id = (@raw_stacks.size + 1).to_u32
+        @raw_stacks << stack
+        @raw_stack_ids[stack] = id
+        id
+      end
+
+      private def symbolicate_stacks : Array(Array(UInt16))
+        return [] of Array(UInt16) if @raw_stacks.empty?
+        {% if flag?(:wasm32) %}
+          @raw_stacks.map { [] of UInt16 }
+        {% else %}
+          @raw_stacks.map do |raw|
+            frames = [] of UInt16
+            raw.printable_backtrace.each do |entry|
+              formatted = format_stack_frame(entry)
+              next unless formatted
+              frames << intern(formatted)
+              break if frames.size >= MAX_STACK_DEPTH
+            end
+            frames
+          end
+        {% end %}
+      end
+
+      private INTERNAL_FRAME_PATTERNS = {
+        "garnet-runtime/profile",
+        "exception/call_stack",
+        "Garnet::Profile",
+        "__crystal_main",
+        "main",
+      }
+
+      private def format_stack_frame(raw : String?) : String?
+        return unless raw
+        return if raw == "???" || raw.empty?
+        return if INTERNAL_FRAME_PATTERNS.any? { |pattern| raw.includes?(pattern) }
+        if idx = raw.index(" in '")
+          loc = raw[0, idx]
+          fn = raw[idx + 5..].rchop('\'')
+          return if INTERNAL_FRAME_PATTERNS.any? { |pattern| fn == pattern || fn.includes?(pattern) }
+          short_loc = shorten_location(loc)
+          short_loc.empty? ? fn : "#{fn} (#{short_loc})"
+        else
+          raw
+        end
+      end
+
+      private def shorten_location(loc : String) : String
+        return "" if loc == "??" || loc.empty?
+        parts = loc.split(':')
+        file = File.basename(parts[0])
+        line = parts[1]?
+        line ? "#{file}:#{line}" : file
       end
 
       # Writes the session to *path*. Returns the path, or `nil` without one.

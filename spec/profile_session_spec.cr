@@ -75,6 +75,26 @@ describe Garnet::Profile::Session do
     expect_raises(P::FormatError, /doesn't define/) { P::Session.read(IO::Memory.new(io.to_slice)) }
   end
 
+  it "round-trips v5 gpu_start_ns and exposes gpu_start_ms on TimelinePass" do
+    frame_start = 10_000_000_i64
+    frames = [P::FrameSample.new(0_u32, frame_start, 16_000_000_i64, 8_000_000_i64, 1_i64, 1_i64, 0_i64, 0_u32, 0_i64, 0, 0_i64)]
+    passes = [
+      P::PassSample.new(0_u32, 0_u16, 1_000_000_i64, 3_500_000_i64, 12, 24, 500_i64, 0_i64, frame_start + 6_200_000_i64),
+      P::PassSample.new(0_u32, 1_u16, 500_000_i64, 2_000_000_i64, 4, 4, 80_i64, 0_i64, P::NO_START),
+    ]
+    session = P::Session.new(names: ["shadow", "scene"], frames: frames, passes: passes)
+    io = IO::Memory.new
+    session.write(io)
+    io.rewind
+    read = P::Session.read(io)
+    read.passes.map(&.gpu_start_ns).should eq([frame_start + 6_200_000_i64, P::NO_START])
+    tl = read.timeline(0).should_not be_nil
+    tl.passes[0].gpu_start_ms.should eq(6.2)
+    tl.passes[1].gpu_start_ms.should be_nil
+    # Timeline span extends to cover GPU completion (6.2 + 3.5 = 9.7 ms > 8.0 ms work_ms).
+    tl.span_ms.should be_close(9.7, 1e-6)
+  end
+
   it "reads version 1 sessions, which have no start times or lanes" do
     io = IO::Memory.new
     le = IO::ByteFormat::LittleEndian
