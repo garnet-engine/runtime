@@ -178,6 +178,19 @@ module Garnet
 
       # Reads a session from *io*. Raises `FormatError` when *io* doesn't
       # hold a session of a supported version.
+      private def self.read_system(io : IO, version : UInt16) : SystemSample
+        frame, name, phase, runs, duration = read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)
+        if version >= 4
+          SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io), read_i64(io))
+        elsif version >= 3
+          SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io))
+        elsif version >= 2
+          SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io))
+        else
+          SystemSample.new(frame, name, phase, runs, duration)
+        end
+      end
+
       def self.read(io : IO) : Session
         magic = Bytes.new(MAGIC.bytesize)
         io.read_fully?(magic) || raise FormatError.new("Not a Garnet profile session (file too short)")
@@ -190,18 +203,7 @@ module Garnet
           FrameSample.new(read_u32(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io), read_i64(io),
             read_i64(io), read_u32(io), read_i64(io), read_i32(io), read_i64(io))
         end
-        systems = read_array(io) do
-          frame, name, phase, runs, duration = read_u32(io), read_u16(io), read_u8(io), read_u16(io), read_i64(io)
-          if version >= 4
-            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io), read_i64(io))
-          elsif version >= 3
-            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io), read_u32(io))
-          elsif version >= 2
-            SystemSample.new(frame, name, phase, runs, duration, read_i64(io), read_u8(io))
-          else
-            SystemSample.new(frame, name, phase, runs, duration)
-          end
-        end
+        systems = read_array(io) { read_system(io, version) }
         passes = read_array(io) do
           if version >= 5
             PassSample.new(read_u32(io), read_u16(io), read_i64(io), read_i64(io), read_i32(io), read_i32(io), read_i64(io), read_i64(io), read_i64(io))
