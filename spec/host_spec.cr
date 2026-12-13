@@ -116,6 +116,21 @@ describe Garnet::HostDriver do
     driver.frames.should eq(4)
     host.cleared?.should be_true
   end
+
+  it "stops at the frame limit reached inside a live-resize callback" do
+    host = LiveResizeHost.new
+    world = Garnet::World.new
+    world.add_resource(Garnet::FramePolicy.new(fixed_delta: 10.milliseconds, frame_limit: 2))
+    widths = [] of Int32
+    world.schedule.add(:update) { |_, _| widths << host.width }
+    driver = Garnet::HostDriver.new(host)
+    world.driver = driver
+    world.run
+
+    widths.should eq([800, 920])
+    driver.frames.should eq(2)
+    host.cleared?.should be_true
+  end
 end
 
 private class LiveResizeHost

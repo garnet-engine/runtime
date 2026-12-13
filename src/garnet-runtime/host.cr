@@ -166,11 +166,13 @@ module Garnet
           next if @in_step || world.exiting? || @host.close_requested?
           sync(runtime, @host.drawable?, !policy.pause_when_unfocused? || @host.focused?)
           step_frame(world, runtime, policy) if runtime.active?
+          nil
         end
 
         until world.exiting?
           @host.poll
-          break if @host.close_requested?
+          # A live-resize frame inside poll can already have reached the limit.
+          break if world.exiting? || @host.close_requested?
           sync(runtime, @host.drawable?, !policy.pause_when_unfocused? || @host.focused?)
           if runtime.active?
             started = Time.instant
