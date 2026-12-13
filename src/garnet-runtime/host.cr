@@ -112,6 +112,17 @@ module Garnet
     # Runs after each active frame.
     def after_frame(world : World) : Nil
     end
+
+    # Registers a callback invoked synchronously during OS modal live-resize /
+    # window-refresh loops (e.g. macOS AppKit / Win32 drag-resizing where
+    # `#poll` blocks until mouse release) so the driver can recompute layout and
+    # present continuously while the user drags a window edge.
+    def on_live_resize(&_block : -> Nil) : Nil
+    end
+
+    # Removes any live-resize callback registered with `#on_live_resize`.
+    def clear_live_resize : Nil
+    end
   end
 
   # Drives a world from a `Host` using `Runtime`'s lifecycle and clock.
@@ -129,6 +140,7 @@ module Garnet
     # The runtime clock, available once `#run` starts.
     getter runtime : Runtime?
     @gc_seen = 0_u64
+    @in_step = false
     {% if flag?(:garnet_profile) %}
       @recorder : Profile::Recorder?
     {% end %}
@@ -150,25 +162,19 @@ module Garnet
         {% end %}
       {% end %}
       begin
+        @host.on_live_resize do
+          next if @in_step || world.exiting? || @host.close_requested?
+          sync(runtime, @host.drawable?, !policy.pause_when_unfocused? || @host.focused?)
+          step_frame(world, runtime, policy) if runtime.active?
+        end
+
         until world.exiting?
           @host.poll
           break if @host.close_requested?
           sync(runtime, @host.drawable?, !policy.pause_when_unfocused? || @host.focused?)
           if runtime.active?
             started = Time.instant
-            @host.before_frame(world)
-            advanced = if delta = policy.fixed_delta
-                         runtime.step(delta)
-                       else
-                         runtime.frame
-                       end
-            next unless advanced
-            @host.after_frame(world)
-            boundary(world, started)
-            @frames += 1
-            if (limit = policy.frame_limit) && @frames >= limit
-              world.exit
-            end
+            next unless step_frame(world, runtime, policy)
             if budget = policy.frame_budget
               rest = budget - (Time.instant - started)
               sleep(rest) if rest > Time::Span.zero
@@ -178,6 +184,7 @@ module Garnet
           end
         end
       ensure
+        @host.clear_live_resize
         {% if flag?(:garnet_profile) && !flag?(:win32) && !flag?(:wasm32) %}
           Signal::TERM.reset
           Signal::INT.reset
@@ -186,6 +193,30 @@ module Garnet
         {% if flag?(:garnet_profile) %}
           @recorder.try &.close(world)
         {% end %}
+      end
+    end
+
+    private def step_frame(world : World, runtime : Runtime, policy : FramePolicy) : Bool
+      return false if @in_step
+      @in_step = true
+      begin
+        started = Time.instant
+        @host.before_frame(world)
+        advanced = if delta = policy.fixed_delta
+                     runtime.step(delta)
+                   else
+                     runtime.frame
+                   end
+        return false unless advanced
+        @host.after_frame(world)
+        boundary(world, started)
+        @frames += 1
+        if (limit = policy.frame_limit) && @frames >= limit
+          world.exit
+        end
+        true
+      ensure
+        @in_step = false
       end
     end
 

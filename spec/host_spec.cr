@@ -102,6 +102,61 @@ describe Garnet::HostDriver do
     driver.frames.should eq(1)
     world.resource(Garnet::Lifecycle).closed?.should be_true
   end
+
+  it "renders continuously during modal live-resize callbacks inside poll" do
+    host = LiveResizeHost.new
+    world = Garnet::World.new
+    seen_widths = [] of Int32
+    world.schedule.add(:update) { |_, _| seen_widths << host.width }
+    driver = Garnet::HostDriver.new(host)
+    world.driver = driver
+    world.run
+
+    seen_widths.should eq([800, 920, 1040, 1040])
+    driver.frames.should eq(4)
+    host.cleared?.should be_true
+  end
+end
+
+private class LiveResizeHost
+  include Garnet::Host
+
+  getter width = 800
+  getter? cleared = false
+  @polls = 0
+  @on_resize : Proc(Nil)? = nil
+
+  def on_live_resize(&block : -> Nil) : Nil
+    @on_resize = block
+  end
+
+  def clear_live_resize : Nil
+    @on_resize = nil
+    @cleared = true
+  end
+
+  def poll : Nil
+    @polls += 1
+    if @polls == 2
+      # Simulate OS modal drag-resize blocking inside poll while firing two resize ticks
+      @width = 920
+      @on_resize.try &.call
+      @width = 1040
+      @on_resize.try &.call
+    end
+  end
+
+  def close_requested? : Bool
+    @polls >= 3
+  end
+
+  def focused? : Bool
+    true
+  end
+
+  def drawable? : Bool
+    true
+  end
 end
 
 describe Garnet::Runtime do
