@@ -49,7 +49,9 @@ active. A close request or `World#exit` ends the loop with `Close`.
 - `Garnet::FramePolicy` (resource) holds `max_frame` (delta clamp, 100 ms),
   `fixed_delta` (exact per-frame delta for captures and replays),
   `pause_when_unfocused`, `frame_limit` and `idle_wait`. Drivers read it
-  every frame.
+  every frame. Frames drawn during a live window resize also count toward
+  `frame_limit`. If one reaches the limit, the driver exits as soon as
+  the host finishes polling.
 
 `Runtime#step(delta)` advances an exact delta while active, alongside
 `Runtime#frame`, which measures the host clock. `Runtime` and the raw hosts
