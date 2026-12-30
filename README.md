@@ -97,6 +97,23 @@ added each system record's start time and lane; version 1 files still
 read, with `NO_START` starts (their timelines are laid end to end and
 marked estimated).
 
+### Audio voice observations
+
+Version 6 appends a frame-indexed audio voice track. Rebuild the editor to
+read new recordings. Files from versions 1 through 5 open with an empty
+`Session#audio_voices` array.
+
+In a profiling build, `Recorder#audio_voice` records a cue or mixer voice
+observation in the current game frame. A cue can be queued or skipped
+before it acquires a mixer voice. Group voices by mixer ID and voice serial.
+If an emitter is known, its world, slot and generation identify the original
+entity even when its slot is reused. The optional display name indexes the
+session name table. Missing gain, pan or bus values remain absent.
+
+The trace exporter places observations on the Audio voices track at the
+start of their game frame. These are observations at frame granularity.
+The 64-bit identifiers are decimal strings in JSON to preserve precision.
+
 ## Crash Reporting
 
 `Garnet::CrashReport.guard(dir, app_name:, app_version:, gpu_info:, logs: ring)`

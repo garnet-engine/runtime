@@ -138,6 +138,7 @@
         @markers = Ring(MarkerSample).new(64)
         @counters = Ring(CounterSample).new(64)
         @gc_pauses = Ring(GCPauseSample).new(64)
+        @audio_voices = Ring(AudioVoiceSample).new(64)
         @origin = Time.instant
         @origin_ticks = Crystal::System::Time.ticks.to_i64!
         @gc_total_bytes = GC.stats.total_bytes.to_i64
@@ -195,6 +196,23 @@
       # Records *value* for the counter *name* in the current frame.
       def count(name : String, value : Float64) : Nil
         locked { @counters.push(CounterSample.new(@frame_index, intern(name), value), keep_from) }
+      end
+
+      # Called on the World thread for observations collected from the mixer
+      # or scene. Numeric identities never consume slots in the name table.
+      def audio_voice(state : AudioVoiceState, *, cue : UInt64? = nil, mixer : UInt64? = nil,
+                      voice : UInt64? = nil, bus : Int32? = nil, kind : AudioVoiceKind = AudioVoiceKind::Unknown,
+                      gain : Float32? = nil, pan : Float32? = nil, entity : EntityHandle? = nil, name : String? = nil) : Nil
+        return if @closed
+        locked do
+          # The shared name table can fill up. Omit a new label rather than
+          # attributing this emitter to the last interned name.
+          label = name.try { |text| @names[text]? || (intern(text) if @name_list.size <= UInt16::MAX) }
+          sample = AudioVoiceSample.new(@frame_index, state, cue, mixer, voice, bus, kind, gain, pan, entity, label)
+          # A snapshot taken mid-frame must still contain every voice
+          # from the oldest completed frame.
+          @audio_voices.push(sample, snapshot_start)
+        end
       end
 
       # Records a span *name* of *duration* in the `user` phase. *started*
@@ -266,15 +284,20 @@
         locked { snapshot }
       end
 
+      private def snapshot_start : UInt32
+        @frame_index >= @window ? @frame_index - @window : 0_u32
+      end
+
       private def snapshot : Session
         # The window of finished frames: the current one hasn't ended.
-        keep = @frame_index >= @window ? @frame_index - @window : 0_u32
+        keep = snapshot_start
         done = @frame_index
         meta = @meta.dup
         meta["frames_recorded"] = JSON::Any.new(done.to_i64)
         resolved_stacks = symbolicate_stacks
         Session.new(meta, @name_list.dup, @frames.to_a(keep, done), @systems.to_a(keep, done), @passes.to_a(keep, done),
-          @markers.to_a(keep, done), @counters.to_a(keep, done), @gc_pauses.to_a(keep, done), resolved_stacks)
+          @markers.to_a(keep, done), @counters.to_a(keep, done), @gc_pauses.to_a(keep, done), resolved_stacks,
+          @audio_voices.to_a(keep, done))
       end
 
       private def intern_raw_stack(stack : Exception::CallStack) : UInt32
