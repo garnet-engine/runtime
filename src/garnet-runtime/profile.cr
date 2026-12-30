@@ -1,5 +1,6 @@
 require "json"
 require "garnet-ecs"
+require "./profile/audio"
 
 module Garnet
   # Profiling sessions recorded by player builds.
@@ -24,7 +25,7 @@ module Garnet
     MAGIC = "GPRF"
     # The session format version this build writes. It reads this and every
     # older version.
-    VERSION = 5_u16
+    VERSION = 6_u16
     # Phase code of spans recorded with `Profile.measure`.
     USER_PHASE = 255_u8
     # Phase code of editor host/UI overhead spans recorded during in-editor Preview.
@@ -160,6 +161,7 @@ module Garnet
       getter markers : Array(MarkerSample)
       getter counters : Array(CounterSample)
       getter gc_pauses : Array(GCPauseSample)
+      getter audio_voices : Array(AudioVoiceSample)
       # Deduplicated call stacks (innermost caller first), each frame an index
       # into `#names`. Referenced by 1-based `stack_id` on `SystemSample` and
       # `MarkerSample`.
@@ -168,7 +170,7 @@ module Garnet
       def initialize(@meta = {} of String => JSON::Any, @names = [] of String, @frames = [] of FrameSample,
                      @systems = [] of SystemSample, @passes = [] of PassSample, @markers = [] of MarkerSample,
                      @counters = [] of CounterSample, @gc_pauses = [] of GCPauseSample,
-                     @stacks = [] of Array(UInt16))
+                     @stacks = [] of Array(UInt16), @audio_voices = [] of AudioVoiceSample)
       end
 
       # Reads the session file at *path*.
@@ -230,7 +232,8 @@ module Garnet
                  else
                    [] of Array(UInt16)
                  end
-        session = new(meta, names, frames, systems, passes, markers, counters, pauses, stacks)
+        voices = version >= 6 ? read_array(io) { read_audio_voice(io) } : [] of AudioVoiceSample
+        session = new(meta, names, frames, systems, passes, markers, counters, pauses, stacks, voices)
         session.validate!
         session
       rescue IO::EOFError
@@ -279,6 +282,7 @@ module Garnet
           io.write_bytes(stack.size.to_u16, IO::ByteFormat::LittleEndian)
           stack.each { |frame_idx| io.write_bytes(frame_idx, IO::ByteFormat::LittleEndian) }
         end
+        Session.write_array(io, @audio_voices) { |sample| Session.write_audio_voice(io, sample) }
       end
 
       # The name at *index* of `#names`.
@@ -296,6 +300,7 @@ module Garnet
       def validate! : Nil
         count = @names.size
         stack_count = @stacks.size
+        @audio_voices.each &.validate!(count)
         bad = @systems.any? { |sample| sample.name >= count || sample.stack_id > stack_count } ||
               @passes.any? { |sample| sample.name >= count } ||
               @markers.any? { |sample| sample.name >= count || sample.stack_id > stack_count } ||
@@ -343,6 +348,14 @@ module Garnet
                 @counters.each do |counter|
                   {name: name(counter.name), ph: "C", pid: 1, tid: 0, ts: (starts[counter.frame]? || 0_i64) / 1000.0,
                    args: {value: counter.value}}.to_json(json)
+                end
+                unless @audio_voices.empty?
+                  {name: "thread_name", ph: "M", pid: 1, tid: 2, args: {name: "Audio voices"}}.to_json(json)
+                  @audio_voices.each do |sample|
+                    label = sample.name.try { |index| name(index) } || "Audio voice"
+                    {name: label, cat: "audio", ph: "i", s: "t", pid: 1, tid: 2,
+                     ts: (starts[sample.frame]? || 0_i64) / 1000.0, args: sample.trace_args}.to_json(json)
+                  end
                 end
                 {name: "process_name", ph: "M", pid: 1, args: {name: @meta["program"]?.try(&.as_s?) || "garnet"}}.to_json(json)
                 {name: "thread_name", ph: "M", pid: 1, tid: 0, args: {name: "frames"}}.to_json(json)
@@ -397,7 +410,7 @@ module Garnet
         String.new(bytes)
       end
 
-      {% for pair in [{"u8", UInt8}, {"u16", UInt16}, {"u32", UInt32}, {"i32", Int32}, {"i64", Int64}, {"f64", Float64}] %}
+      {% for pair in [{"u8", UInt8}, {"u16", UInt16}, {"u32", UInt32}, {"i32", Int32}, {"i64", Int64}, {"f64", Float64}, {"u64", UInt64}, {"f32", Float32}] %}
         private def self.read_{{ pair[0].id }}(io : IO) : {{ pair[1] }}
           io.read_bytes({{ pair[1] }}, IO::ByteFormat::LittleEndian)
         end
